@@ -11,7 +11,7 @@ Scans an S3 bucket for HEIC images, converts them to JPG, and uploads them back 
 ## Install dependencies
 
 ```bash
-pip install boto3 pillow pillow-heif requests
+pip install -r requirements.txt
 ```
 
 ## Environment variables
