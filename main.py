@@ -68,11 +68,21 @@ def update_job_status(job_id, status, key=None, error=None):
     table.put_item(Item=item)
 
 
-def notify_completion(job_id, key, status):
+
+def notify_batch_completion(total, succeeded, failed, succeeded_files, failed_files):
+    subject = f"Batch Job Completed: {succeeded} succeeded, {failed} failed"
+    message = (
+        f"Batch processing complete.\n"
+        f"Total: {total}\n"
+        f"Succeeded: {succeeded}\n"
+        f"Failed: {failed}\n\n"
+        f"Succeeded files:\n" + ("\n".join(succeeded_files) if succeeded_files else "None") + "\n\n"
+        f"Failed files:\n" + ("\n".join(failed_files) if failed_files else "None")
+    )
     sns_client.publish(
         TopicArn=sns_topic_arn,
-        Subject=f"Job {status}: {key}",
-        Message=f"Job {job_id} for file {key} has completed with status: {status}"
+        Subject=subject,
+        Message=message
     )
 
 
@@ -91,7 +101,7 @@ def process_and_upload(job_id, key, receipt_handle):
     if not url:
         print(f"Failed to generate presigned URL for {key}, skipping.")
         update_job_status(job_id, 'FAILED', key=key, error='Failed to generate presigned URL')
-        return
+        return False, key
 
     with tempfile.NamedTemporaryFile(suffix='.heic', delete=False) as heic_tmp, \
          tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as jpg_tmp:
@@ -115,17 +125,16 @@ def process_and_upload(job_id, key, receipt_handle):
         print(f"Done: {key} -> {jpg_key}\n")
 
         update_job_status(job_id, 'COMPLETED', key=key)
-        notify_completion(job_id, key, 'COMPLETED')
 
         # delete message after successful processing
         sqs_client.delete_message(QueueUrl=sqs_queue_url, ReceiptHandle=receipt_handle)
         print(f"Deleted message from queue: {key}")
         print()
+        return True, key
 
     except Exception as e:
         update_job_status(job_id, 'FAILED', key=key, error=str(e))
-        notify_completion(job_id, key, 'FAILED')
-        raise
+        return False, key
 
     finally:
         if os.path.exists(heic_path):
@@ -138,6 +147,13 @@ def main():
     print(f"================================================================")
     print(f"Polling SQS queue for messages...")
     print()
+
+
+    total = 0
+    succeeded = 0
+    failed = 0
+    succeeded_files = []
+    failed_files = []
 
     while True:
         response = sqs_client.receive_message(
@@ -152,14 +168,25 @@ def main():
             break
 
         with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = []
             for message in messages:
                 body = json.loads(message['Body'])
                 key = body['key']
                 job_id = body['job_id']
                 print(f"Queuing for processing: {key} (job: {job_id})")
-                executor.submit(process_and_upload, job_id, key, message['ReceiptHandle'])
+                futures.append(executor.submit(process_and_upload, job_id, key, message['ReceiptHandle']))
+            for future in futures:
+                result, key = future.result()
+                total += 1
+                if result:
+                    succeeded += 1
+                    succeeded_files.append(key)
+                else:
+                    failed += 1
+                    failed_files.append(key)
 
     print(f"================================================================")
+    notify_batch_completion(total, succeeded, failed, succeeded_files, failed_files)
 
 
 if __name__ == '__main__':
