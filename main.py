@@ -6,10 +6,20 @@ import requests
 import pillow_heif
 from PIL import Image
 from botocore.exceptions import ClientError
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import json
 
 pillow_heif.register_heif_opener()
-bucket_name = os.environ.get('BUCKET_NAME')
+source_bucket = os.environ.get('SOURCE_BUCKET')
+destination_bucket = os.environ.get('DESTINATION_BUCKET')
+sqs_queue_url = os.environ.get('SQS_QUEUE_URL')
+sns_topic_arn = os.environ.get('SNS_TOPIC_ARN')
 s3_client = boto3.client('s3')
+sqs_client = boto3.client('sqs')
+dynamodb = boto3.resource('dynamodb')
+sns_client = boto3.client('sns')
+table = dynamodb.Table('iosglacierbackups-jobs')
 
 
 def create_presigned_url(bucket_name, object_name, expiration=3600):
@@ -34,27 +44,53 @@ def convert_heic_to_jpg(heic_path, jpg_path):
     except Exception as e:
         print(f"Conversion failed: {e}")
 
-def already_processed(bucket_name, jpg_key):
+
+def already_processed(jpg_key):
     try:
-        s3_client.head_object(Bucket=bucket_name, Key=jpg_key)
+        s3_client.head_object(Bucket=destination_bucket, Key=jpg_key)
         return True
     except ClientError as e:
         if e.response['Error']['Code'] == '404':
             return False
         raise
-        
-def process_and_upload(bucket_name, key):
+
+
+def update_job_status(job_id, status, key=None, error=None):
+    item = {
+        'job_id': job_id,
+        'status': status,
+        'timestamp': datetime.utcnow().isoformat()
+    }
+    if key:
+        item['key'] = key
+    if error:
+        item['error'] = error
+    table.put_item(Item=item)
+
+
+def notify_completion(job_id, key, status):
+    sns_client.publish(
+        TopicArn=sns_topic_arn,
+        Subject=f"Job {status}: {key}",
+        Message=f"Job {job_id} for file {key} has completed with status: {status}"
+    )
+
+
+def process_and_upload(job_id, key, receipt_handle):
     jpg_key = os.path.splitext(key)[0] + '.jpg'
 
-    if already_processed(bucket_name, jpg_key):
+    if already_processed(jpg_key):
         print(f"Already processed, skipping: {key}")
         print()
+        sqs_client.delete_message(QueueUrl=sqs_queue_url, ReceiptHandle=receipt_handle)
         return
 
-    url = create_presigned_url(bucket_name, key)
+    update_job_status(job_id, 'PROCESSING', key=key)
+
+    url = create_presigned_url(source_bucket, key)
     if not url:
         print(f"Failed to generate presigned URL for {key}, skipping.")
-        print()
+        update_job_status(job_id, 'FAILED', key=key, error='Failed to generate presigned URL')
         return
 
     with tempfile.NamedTemporaryFile(suffix='.heic', delete=False) as heic_tmp, \
@@ -71,12 +107,25 @@ def process_and_upload(bucket_name, key):
         # convert
         convert_heic_to_jpg(heic_path, jpg_path)
 
-        # upload JPG to S3
-        print(f"Uploading {jpg_key} to S3...")
+        # upload JPG to destination bucket
+        print(f"Uploading {jpg_key} to {destination_bucket}...")
         print()
         with open(jpg_path, 'rb') as f:
-            s3_client.put_object(Bucket=bucket_name, Key=jpg_key, Body=f, ContentType='image/jpeg')
+            s3_client.put_object(Bucket=destination_bucket, Key=jpg_key, Body=f, ContentType='image/jpeg')
         print(f"Done: {key} -> {jpg_key}\n")
+
+        update_job_status(job_id, 'COMPLETED', key=key)
+        notify_completion(job_id, key, 'COMPLETED')
+
+        # delete message after successful processing
+        sqs_client.delete_message(QueueUrl=sqs_queue_url, ReceiptHandle=receipt_handle)
+        print(f"Deleted message from queue: {key}")
+        print()
+
+    except Exception as e:
+        update_job_status(job_id, 'FAILED', key=key, error=str(e))
+        notify_completion(job_id, key, 'FAILED')
+        raise
 
     finally:
         if os.path.exists(heic_path):
@@ -85,29 +134,31 @@ def process_and_upload(bucket_name, key):
             os.remove(jpg_path)
 
 
-# main function with paginator
-
 def main():
-
-
-    paginator = s3_client.get_paginator('list_objects_v2')
-    files = []
-    for page in paginator.paginate(Bucket=bucket_name):
-        for obj in page.get('Contents', []):
-            files.append(obj['Key'])
-
     print(f"================================================================")
-    print(f"Found {len(files)} total files. Now let's check which is .heic")
+    print(f"Polling SQS queue for messages...")
     print()
-    heic_files_count = 0
-    for file in files:
-        if file.lower().endswith('.heic'):
-            heic_files_count += 1
-            print(f"Processing: {file}")
-            print()
-            process_and_upload(bucket_name, file)
 
-    print(f"Total heic files: {heic_files_count}")
+    while True:
+        response = sqs_client.receive_message(
+            QueueUrl=sqs_queue_url,
+            MaxNumberOfMessages=10,
+            WaitTimeSeconds=20
+        )
+
+        messages = response.get('Messages', [])
+        if not messages:
+            print("No more messages in queue, exiting.")
+            break
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            for message in messages:
+                body = json.loads(message['Body'])
+                key = body['key']
+                job_id = body['job_id']
+                print(f"Queuing for processing: {key} (job: {job_id})")
+                executor.submit(process_and_upload, job_id, key, message['ReceiptHandle'])
+
     print(f"================================================================")
 
 
